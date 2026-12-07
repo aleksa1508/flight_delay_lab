@@ -4,58 +4,12 @@ import time
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, average_precision_score, balanced_accuracy_score, 
-                             f1_score, precision_recall_curve, precision_score, recall_score, roc_auc_score)
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeClassifier
+                             f1_score, precision_score, recall_score, roc_auc_score)
 import config as cfg
+from train_utils import best_f1_threshold, build_model
 
-DT_BASE = dict(max_depth=12, min_samples_leaf=100)
-RF_BASE = dict(n_estimators=100, max_depth=18, min_samples_leaf=100, max_features="sqrt")
-MODEL_PARAMS = {
-    "Dummy": [],
-    "LogReg": ["C"],
-    "DecisionTree": ["max_depth", "min_samples_leaf"],
-    "RandomForest": ["n_estimators", "max_depth", "min_samples_leaf", "max_features"],
-}
-INT_PARAMS = {"max_depth", "min_samples_leaf", "n_estimators"}
-MODEL_NAMES = tuple(MODEL_PARAMS)
-
-
-def best_f1_threshold(y, probabilities):
-    precision, recall, thresholds = precision_recall_curve(y, probabilities)
-    if len(thresholds) == 0:
-        return 0.5
-    scores = 2 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + 1e-12)
-    return float(thresholds[int(np.nanargmax(scores))])
-
-
-def build_model(name, params):
-    imputer = SimpleImputer(strategy="median", keep_empty_features=True)
-    if name == "Dummy":
-        return make_pipeline(imputer, DummyClassifier(strategy="prior"))
-    if name == "LogReg":
-        return make_pipeline(
-            imputer, StandardScaler(),
-            LogisticRegression(C=params["C"], max_iter=1000, class_weight="balanced",
-                               random_state=cfg.RANDOM_STATE, solver="lbfgs"),
-        )
-    if name == "DecisionTree":
-        return make_pipeline(
-            imputer,
-            DecisionTreeClassifier(**params, class_weight="balanced", random_state=cfg.RANDOM_STATE),
-        )
-    return make_pipeline(
-        imputer,
-        RandomForestClassifier(**params, n_jobs=-1, oob_score=True,
-                               class_weight="balanced", random_state=cfg.RANDOM_STATE),
-    )
-
+MODEL_NAMES = tuple(cfg.MODEL_PARAMS)
 
 def run_experiment(train, val, features, model_name, params, variant):
     missing = [c for c in features if c not in train.columns or c not in val.columns]
@@ -78,8 +32,10 @@ def run_experiment(train, val, features, model_name, params, variant):
     threshold = None if model_name == "Dummy" else best_f1_threshold(y_val, p_val)
     pred = model.predict(x_val) if threshold is None else (p_val >= threshold).astype("int8")
     row = {
-        "experiment": variant, "model": model_name,
-        "features": json.dumps(features), **params,
+        "experiment": variant, 
+        "model": model_name,
+        "features": json.dumps(features), 
+        **params,
         "auc_train": roc_auc_score(y_train, p_train),
         "auc_val": roc_auc_score(y_val, p_val),
         "pr_auc": average_precision_score(y_val, p_val),
@@ -106,16 +62,16 @@ def save_best_config(results, path):
     for experiment, features in cfg.EXPERIMENTS.items():
         models = {}
         subset = results[results["experiment"] == experiment]
-        for model_name in MODEL_PARAMS:
+        for model_name in cfg.MODEL_PARAMS:
             candidates = subset[subset["model"] == model_name].copy()
             if candidates.empty:
                 continue
             best = candidates.sort_values(["f1", "auc_gap"], ascending=[False, True]).iloc[0]
             params = {}
-            for col in MODEL_PARAMS[model_name]:
+            for col in cfg.MODEL_PARAMS[model_name]:
                 value = best[col]
                 if pd.notna(value):
-                    params[col] = int(value) if col in INT_PARAMS else (
+                    params[col] = int(value) if col in cfg.INT_PARAMS else (
                         value if isinstance(value, str) else float(value)
                     )
             models[model_name] = {
@@ -152,16 +108,13 @@ def main():
     models = {
         "Dummy": {},
         "LogReg": {"C": 1.0},
-        "DecisionTree": DT_BASE,
-        "RandomForest": RF_BASE,
+        "DecisionTree": cfg.DT_BASE,
+        "RandomForest": cfg.RF_BASE,
     }
 
     for variant, features in cfg.EXPERIMENTS.items():
         for model_name in args.models:
-            row = run_experiment(
-                train, val, features, model_name, models[model_name],
-                variant,
-            )
+            row = run_experiment(train, val, features, model_name, models[model_name],variant)
             rows.append(row)
             pd.DataFrame(rows).to_csv(args.out, index=False)
             print(
@@ -172,7 +125,7 @@ def main():
             )
 
     results = pd.DataFrame(rows)
-    show = ["experiment", "model", "auc_val", "pr_auc", "precision", "recall", "f1", "auc_gap", "fit_duration_sec"]
+    show = ["experiment", "model", "auc_train", "auc_val", "pr_auc", "precision", "recall", "f1", "auc_gap", "fit_duration_sec"]
     print("\n=== NAJBOLJI REZULTATI NA VALIDACIJI ===")
     print(results.sort_values(["f1", "auc_gap"], ascending=[False, True])[show].head(20).round(3).to_string(index=False))
     save_best_config(results, cfg.CONFIG_PATH)

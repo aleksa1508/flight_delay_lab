@@ -17,7 +17,7 @@ MODELS_DIR = BASE_DIR / "models"
 FINAL_COMPARISON_PATH = RESULTS_DIR / "feature_comparison.csv"
 MODELS_PATH = MODELS_DIR / "experiment_model_meta.json"
 
-TARGET = "is_delayed"       # ciljna promenljiva:1 = kasnjenje pri dolasku >= DELAY_THRESHOLD minuta
+TARGET = "is_delayed"       # ciljna promenljiva: 1 = kasnjenje pri dolasku >= DELAY_THRESHOLD minuta
 DELAY_THRESHOLD = 15
 RANDOM_STATE = 42
 
@@ -30,7 +30,7 @@ FINAL_TRAIN_LAST_MONTH = 9  # final: trening 1-9 a  test 10-12
 TE_SMOOTHING = 50           # jacina kodiranja
 
 
-# Atributi koje modeli koriste (eksplicitna lista, nikad "sve osim cilja")
+# Atributi koje modeli koriste
 FEATURES_BASE = [
     "month", "day_of_week", "is_weekend", "dep_hour", "arr_hour", "scheduled_time", "distance",
     "airline_delay_rate", "origin_delay_rate", "dest_delay_rate", "route_delay_rate",
@@ -48,4 +48,16 @@ FEATURES = FEATURES_BASE + FEATURES_TAIL
 EXPERIMENTS = {
     "base": FEATURES_BASE,
     "base_tail": FEATURES,
+}
+
+
+# Konfiguracija modela
+DT_BASE = dict(max_depth=12, min_samples_leaf=100)
+RF_BASE = dict(n_estimators=100, max_depth=18, min_samples_leaf=100, max_features="sqrt")
+INT_PARAMS = {"max_depth", "min_samples_leaf", "n_estimators"}
+MODEL_PARAMS = {
+    "Dummy": [],
+    "LogReg": ["C"],
+    "DecisionTree": ["max_depth", "min_samples_leaf"],
+    "RandomForest": ["n_estimators", "max_depth", "min_samples_leaf", "max_features"],
 }

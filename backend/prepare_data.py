@@ -1,14 +1,12 @@
 import argparse
 import gc
 import json
-from pathlib import Path
-
 import kagglehub
 import numpy as np
 import pandas as pd
-from timezonefinder import TimezoneFinder
-
 import config as cfg
+from pathlib import Path
+from time_utils import make_local_datetime, timezone_map, local_to_utc
 
 USECOLS = [
     "YEAR", "MONTH", "DAY", "DAY_OF_WEEK", "AIRLINE", "FLIGHT_NUMBER",
@@ -31,9 +29,6 @@ AIRPORT_COLS = ["ORIGIN_AIRPORT", "DESTINATION_AIRPORT"]
 IATA = r"[A-Z]{3}"
 TEXT_COLS = ["airline", "origin", "dest", "route"]
 
-TAIL_FEATURES = cfg.FEATURES_TAIL
-
-
 def load_airport_lookup(path: Path):
     cols = ["AIRPORT_ID", "AIRPORT", "AIRPORT_IS_LATEST", "LATITUDE", "LONGITUDE"]
     lk = pd.read_csv(path, usecols=cols, dtype={"AIRPORT_ID": "str", "AIRPORT": "str"})
@@ -44,63 +39,14 @@ def load_airport_lookup(path: Path):
     coords = lk.set_index("AIRPORT")[["LATITUDE", "LONGITUDE"]].to_dict("index") # mapa "ASA":{"LATITUDE": 40.6, "LONGITUDE": -40.6}
     return id_map, coords
 
-
 def map_airports(df, id_map):
     for c in AIRPORT_COLS:
         numeric = df[c].map(id_map)
         df[c] = numeric.where(numeric.notna(), df[c])
     return df
 
-
-def make_local_datetime(date, hhmm):
-    """Pretvara datum + HHMM u naive lokalni timestamp; 2400 postaje 00:00 narednog dana."""
-    v = pd.to_numeric(hhmm, errors="coerce")
-    h = np.floor(v / 100)
-    m = v % 100
-    valid = v.notna() & h.between(0, 24) & m.between(0, 59) & ~((h == 24) & (m != 0))
-    minutes = (h.where(h < 24, 0) * 60 + m).where(valid)
-    ts = pd.to_datetime(date) + pd.to_timedelta(minutes, unit="m")
-    next_day = (valid & (h == 24)).astype("int8")
-    return ts + pd.to_timedelta(next_day, unit="D")
-
-
-def timezone_map(coords):
-    finder = TimezoneFinder()
-    result = {}
-    for airport, xy in coords.items():
-        lat, lon = xy["LATITUDE"], xy["LONGITUDE"]
-        if pd.notna(lat) and pd.notna(lon):
-            try:
-                result[airport] = finder.timezone_at(lat=float(lat), lng=float(lon))
-            except Exception:
-                result[airport] = None
-    return result
-
-
-def local_to_utc(series, zones, airports):
-    """Konvertuje lokalne timestampove u UTC, grupisano po aerodromu."""
-    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns, UTC]")
-    pairs = pd.DataFrame({"ts": series, "airport": airports}, index=series.index)
-    for airport, part in pairs.groupby("airport", sort=False, observed=True):
-        zone = zones.get(airport)
-        if not zone:
-            continue
-        idx = part.index[part["ts"].notna()]
-        if len(idx) == 0:
-            continue
-        try:
-            localized = part.loc[idx, "ts"].dt.tz_localize(
-                zone, ambiguous="NaT", nonexistent="shift_forward"
-            ).dt.tz_convert("UTC")
-            out.loc[idx] = localized
-        except Exception:
-            # Neispravni ili dvosmisleni DST zapisi ostaju NaT, ne pogadja se vreme.
-            continue
-    return out
-
-
 def load_and_clean(path: Path, lookup_path: Path):
-    print(f"[1/6] Ucitavanje {path} ...")
+    print(f"[1/5] Ucitavanje {path} ...")
     id_map, coords = load_airport_lookup(lookup_path)
     df = pd.read_csv(path, usecols=USECOLS, dtype=DTYPES, low_memory=False)
     print(f"    ucitano: {len(df):,}")
@@ -123,38 +69,37 @@ def load_and_clean(path: Path, lookup_path: Path):
     ok = (df["ORIGIN_AIRPORT"].str.fullmatch(IATA, na=False) & df["DESTINATION_AIRPORT"].str.fullmatch(IATA, na=False))
     df = df.loc[ok].copy()
     df = df[(df["CANCELLED"] == 0) & (df["DIVERTED"] == 0)]
+    # uklanja redove kojima nedostaje kašnjenje pri dolasku, planirano trajanje ili udaljenost
     df = df.dropna(subset=["ARRIVAL_DELAY", "SCHEDULED_TIME", "DISTANCE"])
     df = df.reset_index(drop=True)
     print(f"    zavrseni, mapirani letovi: {len(df):,}")
     return df, coords
 
-
 def add_tail_features(raw, coords):
     """Za svaki let pronalazi poslednji prethodni zavrseni let istog tail-a."""
-    print("[2/6] Vremenske zone i prethodni letovi istog aviona ...")
+    print("[2/5] Vremenske zone i prethodni letovi istog aviona ...")
     zones = timezone_map(coords)
     date = pd.to_datetime(dict(year=raw.YEAR, month=raw.MONTH, day=raw.DAY))
     scheduled_dep_local = make_local_datetime(date, raw["SCHEDULED_DEPARTURE"])
     actual_dep_local = make_local_datetime(date, raw["DEPARTURE_TIME"])
 
-    # UTC trenutka planiranog polaska (trenutak predikcije).
+    # UTC trenutka planiranog polaska (trenutak predikcije)
     sched_utc = local_to_utc(scheduled_dep_local, zones, raw["ORIGIN_AIRPORT"])
     actual_dep_utc = local_to_utc(actual_dep_local, zones, raw["ORIGIN_AIRPORT"])
 
-    # Ocekivani dolazak u UTC koristi stvarni polazak + elapsed time.
+    # Ocekivani dolazak u UTC koristi stvarni polazak + elapsed time
     expected_arrival_utc = actual_dep_utc + pd.to_timedelta(
         pd.to_numeric(raw["ELAPSED_TIME"], errors="coerce"), unit="m"
     )
-    # ARRIVAL_TIME je lokalno vreme na odredisnom aerodromu. Biramo datum
-    # najblizi ocekivanom UTC dolasku, proveravajuci tri susedna lokalna datuma.
+    # ARRIVAL_TIME je lokalno vreme na odredisnom aerodromu. Biramo datum najblizi ocekivanom UTC dolasku, proveravajuci tri susedna lokalna datuma
     arr_hhmm = pd.to_numeric(raw["ARRIVAL_TIME"], errors="coerce")
     arr_base_date = expected_arrival_utc.dt.tz_convert("UTC").dt.tz_localize(None).dt.normalize()
     arr_local_candidates = []
     for offset in (-1, 0, 1):
         candidate_date = arr_base_date + pd.Timedelta(days=offset)
         arr_local_candidates.append(make_local_datetime(candidate_date, arr_hhmm))
-    # Konverzija kandidata u UTC po destinaciji; izaberi najblizi ocekivanom dolasku.
-    # Obrada kandidata jedan po jedan smanjuje vršnu potrošnju RAM-a.
+    # Konverzija kandidata u UTC po destinaciji; izaberi najblizi ocekivanom dolasku
+    # Obrada kandidata jedan po jedan smanjuje vršnu potrošnju RAM-a
     best_delta = np.full(len(raw), np.inf, dtype="float64")
     arrival_utc = pd.Series(pd.NaT, index=raw.index, dtype="datetime64[ns, UTC]")
     expected_ns = expected_arrival_utc.array.asi8
@@ -173,7 +118,7 @@ def add_tail_features(raw, coords):
     arrival_utc.loc[~np.isfinite(best_delta)] = pd.NaT
     del arr_local_candidates, best_delta, expected_ns, expected_valid
 
-    # Samo redovi sa tail-om i validnim stvarnim dolaskom mogu biti prethodni let.
+    # Samo redovi sa tail-om i validnim stvarnim dolaskom mogu biti prethodni let
     previous = pd.DataFrame({
         "TAIL_NUMBER": raw["TAIL_NUMBER"].astype("string"),
         "arrival_utc": arrival_utc,
@@ -206,10 +151,10 @@ def add_tail_features(raw, coords):
         "prev_was_delayed": "tail_prev_was_delayed",
     })
     result = pd.DataFrame(index=raw.index)
-    for c in TAIL_FEATURES:
+    for c in cfg.FEATURES_TAIL:
         result[c] = np.nan
     matched = matched.set_index("_row_id")
-    result.loc[matched.index, TAIL_FEATURES] = matched[TAIL_FEATURES].to_numpy()
+    result.loc[matched.index, cfg.FEATURES_TAIL] = matched[cfg.FEATURES_TAIL].to_numpy()
     result["tail_prev_was_delayed"] = result["tail_prev_was_delayed"].astype("float32")
     print(f"    letovi sa prepoznatim prethodnim zavrsenim letom: "
           f"{result['tail_prev_arrival_delay'].notna().sum():,}")
@@ -219,7 +164,7 @@ def add_tail_features(raw, coords):
 
 
 def add_base_features(raw):
-    print("[3/6] Osnovni atributi ...")
+    print("[3/5] Osnovni atributi ...")
     out = pd.DataFrame(index=raw.index)
     out["month"] = raw["MONTH"].astype("int8")
     out["day_of_week"] = raw["DAY_OF_WEEK"].astype("int8")
@@ -243,13 +188,13 @@ def add_base_features(raw):
 
 
 def add_tail_to_features(feats, tail):
-    for c in TAIL_FEATURES:
+    for c in cfg.FEATURES_TAIL:
         feats[c] = tail[c].astype("float32")
     return feats
 
 
 def split_by_month(df, mode):
-    print(f"[5/6] Vremenska podjela ({mode}) ...")
+    print(f"[4/5] Vremenska podjela ({mode}) ...")
     m = df["month"]
     if mode == "dev":
         masks = {
@@ -274,9 +219,8 @@ def smoothed_rate(keys, y, prior, smoothing):
     g = pd.DataFrame({"key": keys, "y": y}).groupby("key")["y"].agg(["sum", "count"])
     return (g["sum"] + smoothing * prior) / (g["count"] + smoothing)
 
-
+# kodiranje tako da trening red dobija udio ciljne promenljive iskljucivo iz prethodnih datuma
 def target_encode_train(train, col):
-    """Trening red dobija target rate iskljucivo iz prethodnih datuma."""
     smoothing = cfg.TE_SMOOTHING
     work = pd.DataFrame({
         "key": train[col].astype("string").fillna("__MISSING__").to_numpy(),
@@ -302,7 +246,7 @@ def target_encode_train(train, col):
 
 
 def encode(parts):
-    print("[6/6] Kodiranje kategorija ...")
+    print("[5/5] Kodiranje kategorija ...")
     train = parts["train"]
     others = {k: v for k, v in parts.items() if k != "train"}
     meta = {"target_encoding": {}, "prior": float(train[cfg.TARGET].mean())}
@@ -310,9 +254,7 @@ def encode(parts):
         enc, full, prior = target_encode_train(train, col)
         train[f"{col}_delay_rate"] = enc
         for frame in others.values():
-            frame[f"{col}_delay_rate"] = (
-                frame[col].map(full).fillna(prior).astype("float32")
-            )
+            frame[f"{col}_delay_rate"] = (frame[col].map(full).fillna(prior).astype("float32"))
         meta["target_encoding"][col] = {str(k): float(v) for k, v in full.items()}
     for name, frame in parts.items():
         parts[name] = frame.drop(columns=["_flight_date"])
@@ -330,7 +272,7 @@ def save(parts, meta, out_dir, mode, sample):
         "mode": mode, "sample": sample, "target": cfg.TARGET,
         "delay_threshold_min": cfg.DELAY_THRESHOLD,
         "features": cfg.FEATURES,
-        "tail_features": TAIL_FEATURES,
+        "tail_features": cfg.FEATURES_TAIL,
         "tail_history": "latest completed same-tail flight arriving before current scheduled departure (UTC)",
         "n_rows": {k: len(v) for k, v in parts.items()},
         "delay_rate": {k: float(v[cfg.TARGET].mean()) for k, v in parts.items()},
@@ -357,13 +299,14 @@ def prepare_data(sample=None, out_path=None, mode="dev"):
     del tail
     gc.collect()
 
-    # TAIL atributi su vec izracunati nad svim letovima, pre uzorkovanja i podele.
     if sample is not None and sample < len(feats):
         feats = feats.sample(n=sample, random_state=cfg.RANDOM_STATE).sort_index().reset_index(drop=True)
         print(f"Nasumicni uzorak nakon racunanja TAIL atributa: {len(feats):,}")
+
     parts = split_by_month(feats, mode)
     del feats
     gc.collect()
+
     meta = encode(parts)
     save(parts, meta, out_dir, mode, sample)
     print("Priprema podataka zavrsena.")
