@@ -34,10 +34,7 @@ def main():
         path = cfg.PROCESSED_FINAL / f"{split}.parquet"
         missing = sorted(set(columns) - set(pq.ParquetFile(path).schema.names))
         if missing:
-            raise SystemExit(
-                f"{path.name} nema potrebne kolone: {missing}. "
-                "Regenerisi podatke komandom backend/prepare_data.py --mode final."
-            )
+            raise SystemExit(f"{path.name} nema potrebne kolone: {missing}. Regenerisi podatke komandom backend/prepare_data.py --mode final.")
 
     train = pd.read_parquet(cfg.PROCESSED_FINAL / "train.parquet", columns=columns)
     test = pd.read_parquet(cfg.PROCESSED_FINAL / "test.parquet", columns=columns)
@@ -76,6 +73,9 @@ def main():
             time_predict = time.perf_counter()
             probabilities = model.predict_proba(x_test)[:, 1]
             prediction_time = time.perf_counter() - time_predict
+            train_probabilities = model.predict_proba(x_train)[:, 1]
+            auc_train = roc_auc_score(y_train, train_probabilities)
+            auc_test = roc_auc_score(y_test, probabilities)
             predictions = ((probabilities >= threshold).astype("int8") if threshold is not None else model.predict(x_test))
             tn, fp, fn, tp = confusion_matrix(y_test, predictions, labels=[0, 1]).ravel()
             row = {
@@ -87,7 +87,8 @@ def main():
                 "precision": precision_score(y_test, predictions, zero_division=0),
                 "recall": recall_score(y_test, predictions, zero_division=0),
                 "f1_score": f1_score(y_test, predictions, zero_division=0),
-                "roc_auc": roc_auc_score(y_test, probabilities),
+                "roc_auc": auc_test,
+                "auc_gap": auc_train - auc_test,
                 "pr_auc": average_precision_score(y_test, probabilities),
                 "training_time": training_time,
                 "prediction_time": prediction_time,
@@ -122,8 +123,8 @@ def main():
 
     print("\n=== POREDJENJE NA TEST SKUPU ===")
     show = ["experiment", "algorithm", "n_features", "accuracy", "balanced_accuracy", "precision",
-            "recall", "f1_score", "roc_auc", "pr_auc", "training_time", "prediction_time", "threshold"]
-    print(results.sort_values(["f1","auc_gap"], ascending=[False,True])[show].round(3).to_string(index=False))
+            "recall", "f1_score", "auc_gap", "roc_auc", "pr_auc", "training_time", "prediction_time", "threshold"]
+    print(results.sort_values(["f1_score", "auc_gap"], ascending=[False, True])[show].round(3).to_string(index=False))
     print(f"\nTabela je sacuvana u: {cfg.FINAL_COMPARISON_PATH} | Modeli su sacuvani u: {cfg.MODELS_DIR}")
 
 
